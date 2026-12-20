@@ -1,0 +1,257 @@
+name: Build ZWRT Firmware (SR7420)
+
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "Config file path"
+        required: true
+        default: "configs/sr7420.config"
+      enable_ccache:
+        description: "Enable ccache + dl cache acceleration"
+        type: boolean
+        default: true
+      all_kmods:
+        description: "Build all kmods and package zwrt-kmods-packages.tar.zst"
+        type: boolean
+        default: false
+  # Uncomment to build weekly against latest fxfall/ZWRT (next):
+  # schedule:
+  #   - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      # Hash compiler binary content so rebuilt toolchains still hit ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      # Cap ccache size to stay within GitHub's 10 GB repo cache limit
+      CCACHE_MAXSIZE: 4G
+      # External SR7420 vendor packing blobs (patched8 U-Boot & 512 B header)
+      SR7420_BLOB_BASE_URL: "https://raw.githubusercontent.com/doaster-fei/ZWRT-sr7420/sr7420-v4-dist/package/firmware/zte/flies"
+      SR7420_UBOOT_SHA256: "7210909f446a72b5644ada338a3f6fa8d879dda8db357cdf91d20bf08fca4797"
+      SR7420_HEADER_SHA256: "761b54a24178986ab8a84d26ea11e65caa0425da8023dd03bed4a997623c83d3"
+
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build openssl p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Download & verify SR7420 external blobs (outside zwrt/)
+        run: |
+          BLOB_DIR="${GITHUB_WORKSPACE}/sr7420-blobs"
+          mkdir -p "${BLOB_DIR}"
+
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -o "${BLOB_DIR}/sr7420-uboot.bin" \
+            "${SR7420_BLOB_BASE_URL}/sr7420-uboot.bin"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -o "${BLOB_DIR}/sr7420-header.bin" \
+            "${SR7420_BLOB_BASE_URL}/sr7420-header.bin"
+
+          printf '%s  %s\n%s  %s\n' \
+            "${SR7420_UBOOT_SHA256}" "${BLOB_DIR}/sr7420-uboot.bin" \
+            "${SR7420_HEADER_SHA256}" "${BLOB_DIR}/sr7420-header.bin" \
+            | sha256sum -c -
+
+          echo "SR7420_UBOOT_BIN=${BLOB_DIR}/sr7420-uboot.bin" >> "$GITHUB_ENV"
+          echo "SR7420_HEADER_BIN=${BLOB_DIR}/sr7420-header.bin" >> "$GITHUB_ENV"
+
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          # Treeless clone keeps download small while preserving commit graph
+          # so scripts/getver.sh outputs real monotonic r<N>-<hash> for fwupdate OTA.
+          git clone --filter=blob:none --single-branch -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          REV=$(cd zwrt && ./scripts/getver.sh)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "rev=${REV}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-sr7420-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          echo "ZWRT HEAD=${SHA} REV=${REV}"
+
+      # Must restore cache AFTER git clone so non-empty zwrt/ does not break git clone
+      - name: Restore ccache & dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-sr7420-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-sr7420-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-sr7420-ccache-
+
+      - name: Add custom feeds (OpenWrt-nikki)
+        working-directory: zwrt
+        run: |
+          echo "src-git nikki https://github.com/nikkinikki-org/OpenWrt-nikki.git;main" >> feeds.conf.default
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Copy custom files & uci-defaults into zwrt/files/
+        env:
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p zwrt/files/etc/uci-defaults
+          if [ -d files ]; then
+            cp -a files/. zwrt/files/
+          fi
+
+          # Configure luci-app-fwupdate to track this repository's Releases by default
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'if [ "$(uci -q get fwupdate.main.repo)" = "cnjn/immortalwrt" ]; then' \
+            "  uci set fwupdate.main.repo='${TARGET_REPO}'" \
+            '  uci commit fwupdate' \
+            'fi' \
+            'exit 0' \
+            > zwrt/files/etc/uci-defaults/98-sr7420-fwupdate-repo
+
+          # Enforce LF line endings and executable permissions on all uci-defaults scripts
+          find zwrt/files/etc/uci-defaults -type f -exec sed -i 's/\r$//' {} +
+          find zwrt/files/etc/uci-defaults -type f -exec chmod +x {} +
+          ls -la zwrt/files/etc/uci-defaults/
+
+      - name: Apply .config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/sr7420.config' }}
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          cp "${CONFIG_FILE}" zwrt/.config
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          fi
+          if [ "${ALL_KMODS}" = "true" ]; then
+            echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
+          fi
+          cd zwrt
+          make defconfig
+
+          # Fail fast if target profile, requested packages, or NPU TUN modules were dropped by defconfig
+          while IFS= read -r sym; do
+            [ -n "${sym}" ] || continue
+            if ! grep -qxF "${sym}" .config; then
+              echo "ERROR: Requested symbol missing after make defconfig: ${sym}" >&2
+              exit 1
+            fi
+          done < <(grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_|PACKAGE_[^=]+)=y$' "${GITHUB_WORKSPACE}/${CONFIG_FILE}")
+
+          for sym in CONFIG_PACKAGE_kmod-npu-tun=y CONFIG_PACKAGE_kmod-tun=y; do
+            if ! grep -qxF "${sym}" .config; then
+              echo "ERROR: Required NPU/TUN module missing after make defconfig: ${sym}" >&2
+              exit 1
+            fi
+          done
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
+          make -j$(nproc) || make -j1 V=s
+          if [ "${ENABLE_CCACHE}" = "true" ]; then
+            echo "===== ccache statistics ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
+
+      - name: Collect & verify artifacts
+        env:
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+          ZWRT_REV: ${{ steps.zwrt.outputs.rev }}
+        run: |
+          mkdir -p release
+          TARGET_DIR="zwrt/bin/targets/zte/zx279133"
+          find "${TARGET_DIR}" -maxdepth 1 -type f -exec cp -v {} release/ \;
+
+          # Verify SR7420 vendor sysupgrade image was actually generated with exact size (0x43E0214 = 71172628 B)
+          SYSUPGRADE=$(find release -maxdepth 1 -type f -name '*zte_zxslc-sr7420-squashfs-sysupgrade.bin' | head -n 1)
+          if [ -z "${SYSUPGRADE}" ] || [ ! -f "${SYSUPGRADE}" ]; then
+            echo "ERROR: SR7420 squashfs-sysupgrade.bin was not produced! Check SR7420_UBOOT_BIN / SR7420_HEADER_BIN." >&2
+            exit 1
+          fi
+          ACTUAL_SIZE=$(stat -c '%s' "${SYSUPGRADE}")
+          if [ "${ACTUAL_SIZE}" != "71172628" ]; then
+            echo "ERROR: Unexpected SR7420 image size ${ACTUAL_SIZE} (expected 71172628)" >&2
+            exit 1
+          fi
+
+          # Append revision suffix so luci-app-fwupdate matches -(r<N>-<hash>).bin automatically
+          if printf '%s' "${ZWRT_REV}" | grep -Eq '^r[0-9]+(\+[0-9]+)?-[0-9a-f]+$'; then
+            NEW_NAME="${SYSUPGRADE%.bin}-${ZWRT_REV}.bin"
+            mv -v "${SYSUPGRADE}" "${NEW_NAME}"
+          fi
+
+          # Verify manifest is present
+          if ! ls release/*.manifest >/dev/null 2>&1; then
+            echo "ERROR: Build manifest (.manifest) missing in release/" >&2
+            exit 1
+          fi
+
+          if [ "${ALL_KMODS}" = "true" ] && [ -d "${TARGET_DIR}/packages" ]; then
+            tar -C "${TARGET_DIR}" -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+          fi
+
+          # Regenerate sha256sums for exact published filenames
+          (
+            cd release
+            rm -f sha256sums
+            find . -maxdepth 1 -type f ! -name 'sha256sums' -printf '%f\n' | sort | xargs -r sha256sum > sha256sums
+          )
+          ls -lh release/
+          cat release/sha256sums
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT SR7420 ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - **Device**: ZTE ZXSLC SR7420 (问天 BE7200 MAX, `zte_zxslc-sr7420`)
+            - **Source**: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`, `${{ steps.zwrt.outputs.rev }}`)
+            - **Config**: `${{ inputs.config_file || 'configs/sr7420.config' }}`
+            - **Default LAN**: `192.168.5.1/24` (avoids upstream `192.168.1.1` conflict; `br-lan` = `eth4` + `lan1`–`lan3`, WAN = `wan`/`wan6`)
+            - **External Blobs Verified**: patched8 U-Boot (`7210909f...`) + 512 B header (`761b54a2...`)
+            - **Flash Notes**:
+              - First install from stock A-slot: copy `.bin` to `/var/tmp/fw.img` and run `/bin/fw_flashing -f /var/tmp/fw.img` (stock Web UI does NOT accept third-party images).
+              - Subsequent upgrades inside ZWRT: LuCI **System → Firmware Update** (`fwupdate`), **Backup / Flash Firmware**, or `sysupgrade /tmp/fw.img` (keep settings; wait ~60s for T1 trial confirmation before power cycling).
+          files: release/*
