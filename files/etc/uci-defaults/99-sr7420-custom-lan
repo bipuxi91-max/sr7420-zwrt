@@ -1,0 +1,17 @@
+#!/bin/sh
+# Change default LAN IP from 192.168.1.1/24 to 192.168.5.1/24 on first boot
+# to avoid subnet conflict with an upstream 192.168.1.1 WAN gateway, while
+# preserving br-lan (eth4 + lan1..lan3), wan/wan6, and IPv6 (ip6assign=60).
+
+if [ "$(uci -q get network.lan.proto)" = "static" ]; then
+	case "$(uci -q get network.lan.ipaddr)" in
+		192.168.1.1|192.168.1.1/24)
+			uci -q delete network.lan.ipaddr
+			uci -q delete network.lan.netmask
+			uci add_list network.lan.ipaddr='192.168.5.1/24'
+			uci commit network
+			;;
+	esac
+fi
+
+exit 0
