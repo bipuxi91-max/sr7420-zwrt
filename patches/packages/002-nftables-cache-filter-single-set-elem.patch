@@ -1,0 +1,104 @@
+From: SR7420 AI-ZWRT Maintainers <noreply@local>
+Subject: [PATCH] nftables: add cache filter patch for single set-element add/delete
+
+Fixes root cause of dnsmasq 2.93 38% CPU spin and VSZ growth when --nftset
+(sqm-npu enable_dns_sets) runs alongside large interval sets such as
+table inet prism's cn_v4 (6,170+ CIDR intervals).
+
+diff --git a/package/network/utils/nftables/patches/010-cache-filter-single-set-element-cmd.patch b/package/network/utils/nftables/patches/010-cache-filter-single-set-element-cmd.patch
+new file mode 100644
+index 0000000..9952b11
+--- /dev/null
++++ b/package/network/utils/nftables/patches/010-cache-filter-single-set-element-cmd.patch
+@@ -0,0 +1,91 @@
++From: SR7420 AI-ZWRT Maintainers <noreply@local>
++Subject: [PATCH] cache: filter table and set for single set-element add/delete commands
++
++When libnftables evaluates a single `add element` or `delete element` command
++(such as dnsmasq's --nftset calling nft_run_cmd_from_buffer()), evaluate_cache_add()
++and evaluate_cache_del() previously requested NFT_CACHE_SETELEM_MAYBE with an empty
++filter. Because every successful element add advances the kernel nftables genid,
++cache_init_objects() dumped every interval set across every table in the kernel
++(e.g. thousands of GeoIP/CN CIDR intervals in table inet prism) on every DNS reply,
++burning ~110ms CPU per lookup and inflating dnsmasq heap VSZ.
++
++When the command list contains a single CMD_OBJ_ELEMENTS command with an explicit
++table and set name, populate filter->list.{family,table,set} and set
++NFT_CACHE_REFRESH so only the target table/set is queried and partial caches are
++never reused across different sets.
++
++diff --git a/src/cache.c b/src/cache.c
++index bb005c1..70162bd 100644
++--- a/src/cache.c
+++++ b/src/cache.c
++@@ -20,7 +20,9 @@
++ #include <linux/netfilter.h>
++ #include <linux/netfilter/nf_tables.h>
++ 
++-static unsigned int evaluate_cache_add(struct cmd *cmd, unsigned int flags)
+++static unsigned int evaluate_cache_add(struct cmd *cmd, unsigned int flags,
+++				       struct nft_cache_filter *filter,
+++				       bool single_cmd)
++ {
++ 	struct set *set;
++ 
++@@ -53,6 +55,12 @@ static unsigned int evaluate_cache_add(struct cmd *cmd, unsigned int flags)
++ 		flags |= NFT_CACHE_TABLE |
++ 			 NFT_CACHE_SET |
++ 			 NFT_CACHE_SETELEM_MAYBE;
+++		if (single_cmd && cmd->handle.table.name && cmd->handle.set.name) {
+++			filter->list.family = cmd->handle.family;
+++			filter->list.table = cmd->handle.table.name;
+++			filter->list.set = cmd->handle.set.name;
+++			flags |= NFT_CACHE_REFRESH;
+++		}
++ 		break;
++ 	case CMD_OBJ_RULE:
++ 		flags |= NFT_CACHE_TABLE |
++@@ -68,12 +76,20 @@ static unsigned int evaluate_cache_add(struct cmd *cmd, unsigned int flags)
++ 	return flags;
++ }
++ 
++-static unsigned int evaluate_cache_del(struct cmd *cmd, unsigned int flags)
+++static unsigned int evaluate_cache_del(struct cmd *cmd, unsigned int flags,
+++				       struct nft_cache_filter *filter,
+++				       bool single_cmd)
++ {
++ 	switch (cmd->obj) {
++ 	case CMD_OBJ_ELEMENTS:
++ 		flags |= NFT_CACHE_SET |
++ 			 NFT_CACHE_SETELEM_MAYBE;
+++		if (single_cmd && cmd->handle.table.name && cmd->handle.set.name) {
+++			filter->list.family = cmd->handle.family;
+++			filter->list.table = cmd->handle.table.name;
+++			filter->list.set = cmd->handle.set.name;
+++			flags |= NFT_CACHE_REFRESH;
+++		}
++ 		break;
++ 	default:
++ 		flags = NFT_CACHE_TABLE;
++@@ -482,6 +498,7 @@ int nft_cache_evaluate(struct nft_ctx *nft, struct list_head *cmds,
++ 		       unsigned int *pflags)
++ {
++ 	unsigned int flags, batch_flags = NFT_CACHE_EMPTY;
+++	bool single_cmd = list_is_singular(cmds);
++ 	struct cmd *cmd;
++ 
++ 	assert(filter);
++@@ -497,14 +514,14 @@ int nft_cache_evaluate(struct nft_ctx *nft, struct list_head *cmds,
++ 		case CMD_ADD:
++ 		case CMD_INSERT:
++ 		case CMD_CREATE:
++-			flags = evaluate_cache_add(cmd, flags);
+++			flags = evaluate_cache_add(cmd, flags, filter, single_cmd);
++ 			break;
++ 		case CMD_REPLACE:	/* only for rule */
++ 			flags = NFT_CACHE_TABLE | NFT_CACHE_SET;
++ 			break;
++ 		case CMD_DELETE:
++ 		case CMD_DESTROY:
++-			flags = evaluate_cache_del(cmd, flags);
+++			flags = evaluate_cache_del(cmd, flags, filter, single_cmd);
++ 			break;
++ 		case CMD_GET:
++ 			flags = evaluate_cache_get(cmd, flags);

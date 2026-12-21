@@ -1,0 +1,9 @@
+#!/bin/sh
+# Re-apply persisted RTL8372N hardware WAN egress shaper when wan comes up.
+
+[ "$ACTION" = "ifup" ] || exit 0
+[ "$INTERFACE" = "wan" ] || exit 0
+[ -x /usr/sbin/sr7420-wan-shaper ] || exit 0
+
+/usr/sbin/sr7420-wan-shaper apply >/dev/null 2>&1 || true
+exit 0

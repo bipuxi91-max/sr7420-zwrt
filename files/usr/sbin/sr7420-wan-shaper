@@ -1,0 +1,113 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Dynamic hardware WAN egress shaper for ZTE ZXSLC SR7420 (RTL8372N Port 7).
+# Uses upstream RTL8372N DSA TC_SETUP_QDISC_TBF hardware offload
+# (RTL8372N_QOS_EGBW_PORT_BASE, 16 kbps granularity, 0% CPU, works alongside
+# fw4 NPU flowtable hardware offload without throttling LAN1-LAN3 / SFP+).
+#
+# Usage:
+#   sr7420-wan-shaper <kbps>     Set & persist WAN upload cap (e.g. 21500 or 95000)
+#   sr7420-wan-shaper 0|off      Disable hardware WAN upload cap (unlimited)
+#   sr7420-wan-shaper apply      Re-apply persisted UCI rate (used by init/hotplug)
+#   sr7420-wan-shaper status     Show persisted rate and active tc qdisc state
+
+set -eu
+
+DEV="${SR7420_WAN_DEV:-wan}"
+UCI_KEY="network.wan.sr7420_egbw_kbps"
+
+usage() {
+	cat >&2 <<EOF
+Usage: $0 <kbps | 0 | off | apply | status>
+  Examples:
+    $0 21500    # Cap WAN egress at 21.5 Mbps (for ~23M uplink)
+    $0 95000    # Cap WAN egress at 95 Mbps (for 100M uplink)
+    $0 0        # Disable cap (unlimited)
+    $0 status   # Inspect current setting and qdisc
+EOF
+	exit 1
+}
+
+read_saved_kbps() {
+	local val
+	val="$(uci -q get "$UCI_KEY" 2>/dev/null || true)"
+	case "$val" in
+		''|*[!0-9]*) echo "0" ;;
+		*) echo "$val" ;;
+	esac
+}
+
+apply_rate() {
+	local kbps="$1"
+	local burst limit
+
+	[ -d "/sys/class/net/$DEV" ] || {
+		echo "sr7420-wan-shaper: interface '$DEV' not present" >&2
+		return 1
+	}
+	command -v tc >/dev/null 2>&1 || {
+		echo "sr7420-wan-shaper: 'tc' binary not found (install tc-tiny)" >&2
+		return 1
+	}
+
+	if [ "$kbps" -eq 0 ]; then
+		tc qdisc del dev "$DEV" root 2>/dev/null || true
+		echo "sr7420-wan-shaper: disabled on $DEV (unlimited)"
+		return 0
+	fi
+
+	# RTL8372N EGBW: 16 kbps step, max ~16 Gbps, max burst 65535 B (GENMASK(15,0))
+	if [ "$kbps" -lt 64 ] || [ "$kbps" -gt 2500000 ]; then
+		echo "sr7420-wan-shaper: rate must be 0 or 64..2500000 kbps (got $kbps)" >&2
+		return 1
+	fi
+
+	# Keep burst safely under RTL8372N's 65535 B hardware register ceiling
+	# (and limit >= 4*burst so sch_tbf never rejects low rates).
+	if [ "$kbps" -le 30000 ]; then
+		burst=16384
+		limit=65536
+	else
+		burst=32768
+		limit=131072
+	fi
+
+	tc qdisc replace dev "$DEV" root tbf rate "${kbps}kbit" burst "$burst" limit "$limit"
+	echo "sr7420-wan-shaper: active on $DEV at ${kbps} kbps (RTL8372N EGBW HW offload, burst=${burst}B)"
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+	status)
+		saved="$(read_saved_kbps)"
+		echo "Persisted UCI ($UCI_KEY): ${saved} kbps (0 = unlimited)"
+		if command -v tc >/dev/null 2>&1 && [ -d "/sys/class/net/$DEV" ]; then
+			tc qdisc show dev "$DEV"
+		else
+			echo "tc or interface '$DEV' unavailable"
+		fi
+		;;
+	apply)
+		saved="$(read_saved_kbps)"
+		apply_rate "$saved"
+		;;
+	off|none|unlimited)
+		uci -q delete "$UCI_KEY" 2>/dev/null || true
+		uci commit network 2>/dev/null || true
+		apply_rate 0
+		;;
+	0)
+		uci set "$UCI_KEY=0" 2>/dev/null || true
+		uci commit network 2>/dev/null || true
+		apply_rate 0
+		;;
+	*[!0-9]*|'')
+		usage
+		;;
+	*)
+		apply_rate "$cmd"
+		uci set "$UCI_KEY=$cmd" 2>/dev/null || true
+		uci commit network 2>/dev/null || true
+		;;
+esac

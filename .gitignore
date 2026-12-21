@@ -1,0 +1,7 @@
+zwrt/
+sr7420-blobs/
+release/
+*.bin
+*.itb
+*.tar.zst
+.DS_Store

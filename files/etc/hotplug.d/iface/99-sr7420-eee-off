@@ -1,0 +1,16 @@
+#!/bin/sh
+# Keep 802.3az EEE disabled whenever LAN/WAN interfaces come up after replug.
+
+[ "$ACTION" = "ifup" ] || exit 0
+command -v ethtool >/dev/null 2>&1 || exit 0
+
+case "$INTERFACE" in
+	wan|wan6|lan)
+		for p in lan1 lan2 lan3 wan; do
+			[ -d "/sys/class/net/$p" ] || continue
+			ethtool --set-eee "$p" eee off >/dev/null 2>&1 || true
+		done
+		;;
+esac
+
+exit 0

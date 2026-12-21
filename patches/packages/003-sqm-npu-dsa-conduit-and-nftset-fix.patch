@@ -1,0 +1,73 @@
+From: SR7420 AI-ZWRT Maintainers <noreply@local>
+Subject: [PATCH] sqm-npu-policy: use hash timeout nftsets and auto-resolve DSA wan to lan-cpu0
+
+1. Drop the unused `interval` flag from DNS-populated zte_q0..zte_bt nftsets
+   (`flags timeout; timeout 2h;`): dnsmasq --nftset only inserts individual
+   host IPs, never CIDR ranges. Removing `interval` avoids libnftables range
+   element dumps on `add element` and switches lookups to O(1) hash sets.
+2. On DSA topologies (SR7420 RTL8372N), auto-resolve DSA user-port wan_phys
+   (e.g. `wan` with `lower_lan-cpu0` / `phys_switch_id`) to `lan-cpu0` before
+   programming NPU QoS scheduler/shaper ioctls, preventing -EOPNOTSUPP while
+   preserving `wan_l3` for nf_sqm L3 direction detection.
+
+diff --git a/package/zte/sqm-npu-policy/src/sqm_ctl_policy.c b/package/zte/sqm-npu-policy/src/sqm_ctl_policy.c
+index c6e80c5..ea782e6 100644
+--- a/package/zte/sqm-npu-policy/src/sqm_ctl_policy.c
++++ b/package/zte/sqm-npu-policy/src/sqm_ctl_policy.c
+@@ -443,8 +443,8 @@ static void build_nft_table(const struct zc_uci_doc *doc,
+ 			zc_buf_printf(nb, "\tset zte_mac_q%u { type ether_addr; }\n", q);
+ 		for (size_t i = 0; i < sizeof(stems) / sizeof(stems[0]); i++) {
+ 			zc_buf_printf(nb,
+-				      "\tset %s4 { type ipv4_addr; flags interval,timeout; timeout 2h; }\n"
+-				      "\tset %s6 { type ipv6_addr; flags interval,timeout; timeout 2h; }\n",
++				      "\tset %s4 { type ipv4_addr; flags timeout; timeout 2h; }\n"
++				      "\tset %s6 { type ipv6_addr; flags timeout; timeout 2h; }\n",
+ 				      stems[i], stems[i]);
+ 		}
+ 	}
+@@ -656,6 +656,31 @@ static bool sqm_port_in_wan_req(const char *ifname,
+ 	return false;
+ }
+ 
++static bool sqm_resolve_dsa_conduit(const char *ifname, char *out, size_t out_sz)
++{
++	char net_p[256], sw_p[256], lcpu_p[256], rel[384];
++	struct stat sb;
++
++	if (!ifname || !*ifname || !out || out_sz < 16U ||
++	    strcmp(ifname, "lan-cpu0") == 0)
++		return false;
++
++	snprintf(net_p, sizeof(net_p), "/sys/class/net/%.15s/lower_lan-cpu0", ifname);
++	if (stat(zc_rel_path(net_p, rel, sizeof(rel)), &sb) == 0) {
++		snprintf(out, out_sz, "lan-cpu0");
++		return true;
++	}
++
++	snprintf(sw_p, sizeof(sw_p), "/sys/class/net/%.15s/phys_switch_id", ifname);
++	snprintf(lcpu_p, sizeof(lcpu_p), "/sys/class/net/lan-cpu0");
++	if (stat(zc_rel_path(sw_p, rel, sizeof(rel)), &sb) == 0 &&
++	    stat(zc_rel_path(lcpu_p, rel, sizeof(rel)), &sb) == 0) {
++		snprintf(out, out_sz, "lan-cpu0");
++		return true;
++	}
++	return false;
++}
++
+ static void collect_lan_shaper_ports(const char *wan_phys,
+ 				     const struct zte_npu_wan_ports_req *wreq,
+ 				     char out_ports[8][16], size_t *out_cnt)
+@@ -981,6 +1006,13 @@ static int cmd_apply_policy(bool write_stamp, bool allow_dedup)
+ 		snprintf(wan_l3, sizeof(wan_l3), "auto");
+ 	}
+ 
++	{
++		char dsa_conduit[16];
++		if (wan_phys[0] &&
++		    sqm_resolve_dsa_conduit(wan_phys, dsa_conduit, sizeof(dsa_conduit)))
++			snprintf(wan_phys, sizeof(wan_phys), "%.15s", dsa_conduit);
++	}
++
+ 	uint32_t upload = zc_uci_get_u32(wan, "upload", 0);
+ 	uint32_t download = zc_uci_get_u32(wan, "download", 0);
+ 	uint32_t weights[8];

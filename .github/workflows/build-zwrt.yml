@@ -7,6 +7,10 @@ on:
         description: "Config file path"
         required: true
         default: "configs/sr7420.config"
+      zwrt_ref:
+        description: "fxfall/ZWRT ref (pinned SHA for reproducible builds, or 'next' for latest)"
+        required: true
+        default: "7899e8cbb4fc273f7bb545333df3556a2c2a543f"
       enable_ccache:
         description: "Enable ccache + dl cache acceleration"
         type: boolean
@@ -80,19 +84,35 @@ jobs:
           echo "SR7420_UBOOT_BIN=${BLOB_DIR}/sr7420-uboot.bin" >> "$GITHUB_ENV"
           echo "SR7420_HEADER_BIN=${BLOB_DIR}/sr7420-header.bin" >> "$GITHUB_ENV"
 
-      - name: Clone fxfall/ZWRT (next)
+      - name: Clone fxfall/ZWRT (pinned ref or next)
         id: zwrt
+        env:
+          ZWRT_REF: ${{ inputs.zwrt_ref || '7899e8cbb4fc273f7bb545333df3556a2c2a543f' }}
         run: |
           # Treeless clone keeps download small while preserving commit graph
           # so scripts/getver.sh outputs real monotonic r<N>-<hash> for fwupdate OTA.
           git clone --filter=blob:none --single-branch -b next https://github.com/fxfall/ZWRT.git zwrt
+          if [ "${ZWRT_REF}" != "next" ]; then
+            git -C zwrt reset --hard "${ZWRT_REF}"
+          fi
           SHA=$(git -C zwrt rev-parse --short HEAD)
-          REV=$(cd zwrt && ./scripts/getver.sh)
+          FULL_SHA=$(git -C zwrt rev-parse HEAD)
+          CFG_SHA=$(git rev-parse --short=7 HEAD)
+          BASE_REV=$(cd zwrt && ./scripts/getver.sh)
+          # Append +<GITHUB_RUN_NUMBER> so same-SHA rebuilds remain strictly monotonic
+          # for luci-app-fwupdate (expects r<N>+<M>-<hash> and checks N+M strictly increases).
+          if [[ "${BASE_REV}" =~ ^r([0-9]+)(\+[0-9]+)?-([0-9a-f]+)$ ]]; then
+            REV="r${BASH_REMATCH[1]}+${GITHUB_RUN_NUMBER}-${BASH_REMATCH[3]}"
+            printf '%s\n' "${REV}" > zwrt/version
+          else
+            REV="${BASE_REV}"
+          fi
           DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
           echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "full_sha=${FULL_SHA}" >> "$GITHUB_OUTPUT"
           echo "rev=${REV}" >> "$GITHUB_OUTPUT"
-          echo "tag=zwrt-sr7420-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
-          echo "ZWRT HEAD=${SHA} REV=${REV}"
+          echo "tag=zwrt-sr7420-${DATE}-${SHA}-${CFG_SHA}-b${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "ZWRT HEAD=${FULL_SHA} BASE_REV=${BASE_REV} REV=${REV}"
 
       # Must restore cache AFTER git clone so non-empty zwrt/ does not break git clone
       - name: Restore ccache & dl cache
@@ -102,9 +122,9 @@ jobs:
           path: |
             zwrt/.ccache
             zwrt/dl
-          key: zwrt-sr7420-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          key: zwrt-sr7420-ccache-${{ hashFiles('configs/**', 'patches/**') }}-${{ github.run_id }}
           restore-keys: |
-            zwrt-sr7420-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-sr7420-ccache-${{ hashFiles('configs/**', 'patches/**') }}-
             zwrt-sr7420-ccache-
 
       - name: Add custom feeds (OpenWrt-nikki)
@@ -117,6 +137,24 @@ jobs:
         run: |
           ./scripts/feeds update -a
           ./scripts/feeds install -a
+
+      - name: Apply custom patches (kernel & packages)
+        run: |
+          shopt -s nullglob
+          for p in patches/kernel/*.patch; do
+            dest="zwrt/target/linux/zte/patches-7.3/$(basename "$p")"
+            if [ -e "${dest}" ]; then
+              echo "ERROR: Kernel patch filename collision: ${dest}" >&2
+              exit 1
+            fi
+            cp -v "$p" "${dest}"
+          done
+
+          for p in patches/packages/*.patch; do
+            echo "Applying package patch: $p"
+            git -C zwrt apply --check "${GITHUB_WORKSPACE}/$p"
+            git -C zwrt apply --verbose "${GITHUB_WORKSPACE}/$p"
+          done
 
       - name: Copy custom files & uci-defaults into zwrt/files/
         env:
@@ -137,10 +175,20 @@ jobs:
             'exit 0' \
             > zwrt/files/etc/uci-defaults/98-sr7420-fwupdate-repo
 
-          # Enforce LF line endings and executable permissions on all uci-defaults scripts
-          find zwrt/files/etc/uci-defaults -type f -exec sed -i 's/\r$//' {} +
-          find zwrt/files/etc/uci-defaults -type f -exec chmod +x {} +
-          ls -la zwrt/files/etc/uci-defaults/
+          # Enforce LF line endings across all overlay files
+          find zwrt/files -type f -exec sed -i 's/\r$//' {} +
+
+          # Enforce executable permissions and validate shell syntax on scripts
+          for d in zwrt/files/etc/uci-defaults zwrt/files/etc/init.d zwrt/files/etc/hotplug.d/iface zwrt/files/usr/sbin; do
+            if [ -d "$d" ]; then
+              find "$d" -type f -exec chmod +x {} +
+              for s in "$d"/*; do
+                [ -f "$s" ] || continue
+                sh -n "$s"
+              done
+            fi
+          done
+          find zwrt/files -type f -exec ls -la {} +
 
       - name: Apply .config
         env:
@@ -158,14 +206,14 @@ jobs:
           cd zwrt
           make defconfig
 
-          # Fail fast if target profile, requested packages, or NPU TUN modules were dropped by defconfig
+          # Fail fast if target profile, requested packages, CONFIG_KERNEL_DEVMEM, or NPU TUN modules were dropped
           while IFS= read -r sym; do
             [ -n "${sym}" ] || continue
             if ! grep -qxF "${sym}" .config; then
               echo "ERROR: Requested symbol missing after make defconfig: ${sym}" >&2
               exit 1
             fi
-          done < <(grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_|PACKAGE_[^=]+)=y$' "${GITHUB_WORKSPACE}/${CONFIG_FILE}")
+          done < <(grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_|PACKAGE_[^=]+|KERNEL_DEVMEM)=y$' "${GITHUB_WORKSPACE}/${CONFIG_FILE}")
 
           for sym in CONFIG_PACKAGE_kmod-npu-tun=y CONFIG_PACKAGE_kmod-tun=y; do
             if ! grep -qxF "${sym}" .config; then
@@ -247,8 +295,14 @@ jobs:
           name: "ZWRT SR7420 ${{ steps.zwrt.outputs.tag }}"
           body: |
             - **Device**: ZTE ZXSLC SR7420 (问天 BE7200 MAX, `zte_zxslc-sr7420`)
-            - **Source**: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`, `${{ steps.zwrt.outputs.rev }}`)
+            - **Source**: `fxfall/ZWRT` (`${{ steps.zwrt.outputs.full_sha }}`, `${{ steps.zwrt.outputs.rev }}`)
             - **Config**: `${{ inputs.config_file || 'configs/sr7420.config' }}`
+            - **AI-ZWRT Enhancements**:
+              - Warm-reboot `pll init` permanent fix (`CONFIG_KERNEL_DEVMEM=y` enables `/dev/mem` for `sr7420-rstctrl`)
+              - `zte-fwslot`: read-only recognition of Stock Slot A `0x44e0000` fallback header (never overwrites Slot A)
+              - `nftables` + `sqm-npu`: eliminates `dnsmasq` 38% CPU spin with `--nftset` + auto-resolves DSA `wan -> lan-cpu0`
+              - RTL8372N Port 7 hardware WAN egress shaper CLI: `sr7420-wan-shaper <kbps|0|status>` (`tc-tiny` + `kmod-sched-core`, 0% CPU, works with NPU flowtable offload)
+              - HTTPS LuCI (`luci-ssl-openssl`), BBR + low-latency sysctl, clean boot/hotplug EEE-off, curated OAF rules
             - **Default LAN**: `192.168.5.1/24` (avoids upstream `192.168.1.1` conflict; `br-lan` = `eth4` + `lan1`–`lan3`, WAN = `wan`/`wan6`)
             - **External Blobs Verified**: patched8 U-Boot (`7210909f...`) + 512 B header (`761b54a2...`)
             - **Flash Notes**:

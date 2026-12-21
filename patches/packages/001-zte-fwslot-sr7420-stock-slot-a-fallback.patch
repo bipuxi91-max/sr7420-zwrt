@@ -1,0 +1,176 @@
+From: SR7420 AI-ZWRT Maintainers <noreply@local>
+Subject: [PATCH] zte-fwslot: recognize SR7420 stock 0x44e0000 header as read-only fallback
+
+Stock ZXSLC SR7420 firmware (e.g. V1.0.0.3B6.8000 in Slot A / mtd5) places its
+valid 512-byte version header at slot+0x44e0000 (H_FW_SIZE=0x44e0000) rather
+than ZWRT's slot+0x43e0000. cspboot recognizes both offsets and reports the
+stock header offset in /chosen/versioninfo, but zte-fwslot previously only
+probed 0x43e0000, causing `slot 0 valid=false`, blocking Slot B sysupgrade
+(`refusing to flash without a fallback`), and preventing trial boot-guard/
+boot-ok confirmation.
+
+Add board->alt_header_offset (0x44e0000 on SR7420) for strictly read-only
+probing (info, max_serial, versioninfo, fallback verification, trial guard/
+confirm) while refusing any flash or header rewrite against a slot holding
+a stock alt-offset header.
+
+diff --git a/package/zte/zte-fwslot/src/zte-fwslot.c b/package/zte/zte-fwslot/src/zte-fwslot.c
+index 3b12af5..caf3a29 100644
+--- a/package/zte/zte-fwslot/src/zte-fwslot.c
++++ b/package/zte/zte-fwslot/src/zte-fwslot.c
+@@ -128,6 +128,7 @@ struct board_profile {
+ 	uint32_t uboot_size;
+ 	uint32_t body_max;	/* maximum package body length, 0 = no limit */
+ 	uint32_t header_offset;	/* fixed version header offset, 0 = scan */
++	uint32_t alt_header_offset; /* read-only stock fallback header offset */
+ };
+ 
+ static const struct board_profile board_sr1010 = {
+@@ -139,6 +140,7 @@ static const struct board_profile board_sr1010 = {
+ 	.uboot_size = UBOOT_SIZE,
+ 	.body_max = 0,
+ 	.header_offset = 0,
++	.alt_header_offset = 0,
+ };
+ 
+ static const struct board_profile board_sr7420 = {
+@@ -150,6 +152,7 @@ static const struct board_profile board_sr7420 = {
+ 	.uboot_size = UBOOT_SIZE,
+ 	.body_max = 0x43e0000,	/* the header block sits right behind it */
+ 	.header_offset = 0x43e0000,
++	.alt_header_offset = 0x44e0000, /* stock V1.0.0.3B6.8000 header (RO fallback) */
+ };
+ 
+ static const struct board_profile *const board_profiles[] = {
+@@ -450,26 +453,39 @@ static bool mtd_try_read(struct mtd *m, uint64_t ofs, void *buf, size_t len)
+  * (slot + 0x43E0000) and never scans, so only that block is considered.
+  * Returns the offset within the slot, or -1, and fills *serial when found.
+  */
+-static long slot_scan(struct mtd *m, uint32_t *serial)
++static long slot_probe_fixed_header(struct mtd *m, uint64_t ofs,
++				    uint32_t *serial)
++{
++	uint8_t hdr[VER_HDR_SIZE];
++
++	if (ofs + VER_HDR_SIZE > m->info.size || mtd_bad(m, ofs))
++		return -1;
++	if (!mtd_try_read(m, ofs, hdr, sizeof(hdr)))
++		return -1;
++	if (memcmp(hdr + H_INNER_MAGIC, inner_magic, 16))
++		return -1;
++	if (crc32(hdr, H_CRC) != rd32(hdr, H_CRC) ||
++	    crc32(hdr, H_CRC2) != rd32(hdr, H_CRC2))
++		return -1;
++	if (serial)
++		*serial = rd32(hdr, H_SERIAL);
++	return (long)ofs;
++}
++
++static long slot_scan_ex(struct mtd *m, uint32_t *serial, bool allow_alt)
+ {
+ 	uint8_t hdr[VER_HDR_SIZE];
+ 	uint32_t bs = m->info.erasesize;
+ 
+ 	if (board->header_offset) {
+-		uint64_t ofs = board->header_offset;
++		long ofs = slot_probe_fixed_header(m, board->header_offset, serial);
+ 
+-		if (ofs + VER_HDR_SIZE > m->info.size || mtd_bad(m, ofs))
+-			return -1;
+-		if (!mtd_try_read(m, ofs, hdr, sizeof(hdr)))
+-			return -1;
+-		if (memcmp(hdr + H_INNER_MAGIC, inner_magic, 16))
+-			return -1;
+-		if (crc32(hdr, H_CRC) != rd32(hdr, H_CRC) ||
+-		    crc32(hdr, H_CRC2) != rd32(hdr, H_CRC2))
+-			return -1;
+-		if (serial)
+-			*serial = rd32(hdr, H_SERIAL);
+-		return (long)ofs;
++		if (ofs >= 0)
++			return ofs;
++		if (allow_alt && board->alt_header_offset)
++			return slot_probe_fixed_header(m, board->alt_header_offset,
++						       serial);
++		return -1;
+ 	}
+ 
+ 	for (uint64_t ofs = 0; ofs + VER_HDR_SIZE <= m->info.size; ofs += bs) {
+@@ -487,6 +503,25 @@ static long slot_scan(struct mtd *m, uint32_t *serial)
+ 	return -1;
+ }
+ 
++static long slot_scan(struct mtd *m, uint32_t *serial)
++{
++	return slot_scan_ex(m, serial, true);
++}
++
++static bool slot_has_readonly_alt_header(int idx)
++{
++	struct mtd m;
++	bool is_alt;
++
++	if (!board->header_offset || !board->alt_header_offset || idx < 0)
++		return false;
++	mtd_open(&m, idx, false);
++	is_alt = slot_probe_fixed_header(&m, board->header_offset, NULL) < 0 &&
++		 slot_probe_fixed_header(&m, board->alt_header_offset, NULL) >= 0;
++	close(m.fd);
++	return is_alt;
++}
++
+ /* Highest serial across known slots, 0 if none has a valid header. */
+ static uint32_t max_serial(void)
+ {
+@@ -565,7 +600,8 @@ static long versioninfo_slot_offset(void)
+ 	ho = rd32(rec, 0x8);
+ 	if (!board || so != board->slot[slot])
+ 		return -1;
+-	if (board->header_offset && ho != so + board->header_offset)
++	if (board->header_offset && ho != so + board->header_offset &&
++	    (!board->alt_header_offset || ho != so + board->alt_header_offset))
+ 		return -1;
+ 	return (long)so;
+ }
+@@ -773,7 +809,7 @@ static int slot_header_open(int slot, bool writable, struct mtd *m,
+ 	if (idx < 0)
+ 		return -1;
+ 	mtd_open(m, idx, writable);
+-	*hpos = slot_scan(m, &serial);
++	*hpos = slot_scan_ex(m, &serial, !writable);
+ 	if (*hpos < 0 || !mtd_try_read(m, *hpos, hdr, VER_HDR_SIZE)) {
+ 		close(m->fd);
+ 		return -1;
+@@ -1291,7 +1327,7 @@ static void write_slot_fixed(struct mtd *m, const struct package *p,
+ 	fsync(m->fd);
+ 
+ 	/* 5. Read back: header first, then the CRCs cspboot/U-Boot check. */
+-	if (slot_scan(m, &read_serial) < 0 || read_serial != serial ||
++	if (slot_scan_ex(m, &read_serial, false) < 0 || read_serial != serial ||
+ 	    !mtd_try_read(m, hofs, read_hdr, sizeof(read_hdr)) ||
+ 	    memcmp(read_hdr + H_INNER_MAGIC, inner_magic, 16) ||
+ 	    crc32(read_hdr, H_CRC) != rd32(read_hdr, H_CRC) ||
+@@ -1516,6 +1552,8 @@ static int cmd_flash_to(const char *path, const char *mode)
+ 	idx = mtd_find_by_offset(board->slot[target_slot]);
+ 	if (idx < 0)
+ 		fail("target slot partition not found");
++	if (slot_has_readonly_alt_header(idx))
++		fail("target slot holds a read-only stock vendor header; refusing to overwrite fallback slot");
+ 	mtd_open(&m, idx, true);
+ 	bs = m.info.erasesize;
+ 	if (m.info.size <= bs || p.body_len > m.info.size - bs)
+@@ -1682,7 +1720,13 @@ static int cmd_switch_to(int target, int expect_slot, bool has_expect_serial,
+ 	}
+ 
+ 	if (slot_header_open(target, true, &m, hdr, &hpos) < 0) {
+-		fprintf(stderr, "zte-fwslot: slot %d holds no firmware\n", target);
++		idx = mtd_find_by_offset(board->slot[target]);
++		if (slot_has_readonly_alt_header(idx))
++			fprintf(stderr,
++				"zte-fwslot: slot %d holds a read-only stock vendor header at %#x; refusing to rewrite it\n",
++				target, board->alt_header_offset);
++		else
++			fprintf(stderr, "zte-fwslot: slot %d holds no firmware\n", target);
+ 		close(lock_fd);
+ 		return 1;
+ 	}

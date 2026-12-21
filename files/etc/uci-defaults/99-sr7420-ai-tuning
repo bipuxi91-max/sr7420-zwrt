@@ -1,0 +1,183 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Idempotent zero-secret AI-ZWRT defaults for ZTE ZXSLC SR7420 (BE7200 MAX).
+# Safe across sysupgrade: never overwrites existing user passwords, Wi-Fi
+# SSIDs/keys, proxy profiles, or customized bandwidth/rule settings.
+
+uci_list_has() {
+	local cfg="$1"
+	local needle="$2"
+	local item
+
+	for item in $(uci -q get "$cfg" 2>/dev/null); do
+		[ "$item" = "$needle" ] && return 0
+	done
+	return 1
+}
+
+uci_add_list_once() {
+	local cfg="$1"
+	local val="$2"
+
+	uci_list_has "$cfg" "$val" || uci add_list "$cfg=$val"
+}
+
+ai_defaults_applied="$(uci -q get system.@system[0].sr7420_ai_defaults)"
+
+# 1. Enable clean procd EEE-off and WAN shaper boot services (avoids /etc/rc.local)
+if [ -x /etc/init.d/sr7420-eee-off ]; then
+	/etc/init.d/sr7420-eee-off enable 2>/dev/null || true
+fi
+if [ -x /etc/init.d/sr7420-wan-shaper ]; then
+	/etc/init.d/sr7420-wan-shaper enable 2>/dev/null || true
+fi
+
+# 2. CPUFreq: lock 1.3 GHz performance (never 1.4 GHz) when still at default
+if [ -f /etc/config/cpufreq ] && uci -q get cpufreq.cpufreq >/dev/null 2>&1; then
+	cur_gov="$(uci -q get cpufreq.cpufreq.governor0)"
+	cur_max="$(uci -q get cpufreq.cpufreq.maxfreq0)"
+	if [ "$ai_defaults_applied" != "1" ] && {
+		[ -z "$cur_max" ] || [ "$cur_max" = "1000000" ] || [ "$cur_max" = "1400000" ] ||
+		[ "$cur_gov" = "schedutil" ] || [ "$cur_gov" = "ondemand" ];
+	}; then
+		uci set cpufreq.cpufreq.governor0='performance'
+		uci set cpufreq.cpufreq.minfreq0='1300000'
+		uci set cpufreq.cpufreq.maxfreq0='1300000'
+		uci -q set cpufreq.global=settings
+		uci set cpufreq.global.set='1'
+		uci commit cpufreq
+	elif [ "$cur_max" = "1400000" ]; then
+		uci set cpufreq.cpufreq.maxfreq0='1300000'
+		uci commit cpufreq
+	fi
+fi
+
+# 3. Firewall: BBR + HW flow offloading + FullCone NAT on fresh install
+if [ "$ai_defaults_applied" != "1" ] && [ -f /etc/config/firewall ] &&
+   uci -q get firewall.@defaults[0] >/dev/null 2>&1; then
+	uci set firewall.@defaults[0].tcpcca='bbr'
+	uci set firewall.@defaults[0].flow_offloading='1'
+	uci set firewall.@defaults[0].flow_offloading_hw='1'
+	uci set firewall.@defaults[0].fullcone='1'
+	uci commit firewall
+fi
+
+# 4. NPU Smart SQM v5: bind DSA conduit lan-cpu0 + low-latency queue policy
+if [ -f /etc/config/sqm-npu ] && uci -q get sqm-npu.wan >/dev/null 2>&1; then
+	cur_wan_if="$(uci -q get sqm-npu.wan.wan_ifname)"
+	if [ -z "$cur_wan_if" ] || [ "$cur_wan_if" = "auto" ]; then
+		uci set sqm-npu.wan.wan_ifname='lan-cpu0'
+		uci commit sqm-npu
+	fi
+	if [ "$ai_defaults_applied" != "1" ] &&
+	   [ "$(uci -q get sqm-npu.wan.enabled)" != "1" ]; then
+		uci set sqm-npu.wan.enabled='1'
+		uci set sqm-npu.wan.wan_ifname='lan-cpu0'
+		uci set sqm-npu.wan.profile='smart'
+		uci set sqm-npu.wan.strict_q0='1'
+		uci set sqm-npu.wan.trust_dscp='2'
+		uci set sqm-npu.wan.wash_dscp_down='1'
+		uci set sqm-npu.wan.enable_custom_oaf='1'
+		# Note: nftables + sqm-npu patches eliminate dnsmasq CPU spin if re-enabled;
+		# default 0 avoids populating Prism FakeIP addresses while kernel nf_sqm DPI
+		# already classifies real flows by SNI/Host/L7 signatures.
+		uci set sqm-npu.wan.enable_dns_sets='0'
+		uci commit sqm-npu
+	fi
+fi
+
+# 5. dnsmasq: never bind port 53 on WAN/WAN6 interfaces (safe additive)
+if [ -f /etc/config/dhcp ] && uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
+	uci_add_list_once dhcp.@dnsmasq[0].notinterface 'wan'
+	uci_add_list_once dhcp.@dnsmasq[0].notinterface 'wan6'
+	uci commit dhcp
+fi
+
+# 6. AdGuard Home: Go runtime GC + 150 MiB memory limit (keeps enabled untouched)
+if [ -f /etc/config/adguardhome ] && uci -q get adguardhome.config >/dev/null 2>&1; then
+	agh_changed=0
+	if [ -z "$(uci -q get adguardhome.config.gc)" ]; then
+		uci set adguardhome.config.gc='50'
+		agh_changed=1
+	fi
+	cur_mem="$(uci -q get adguardhome.config.memlimit)"
+	if [ -z "$cur_mem" ] || [ "$cur_mem" = "0" ]; then
+		uci set adguardhome.config.memlimit='157286400'
+		agh_changed=1
+	fi
+	[ "$agh_changed" = "1" ] && uci commit adguardhome
+fi
+
+# 7. Prism: low-jitter China DNS defaults (only when cn_dns is unset)
+if [ -f /etc/config/prism ] && uci -q get prism.config >/dev/null 2>&1; then
+	if [ -z "$(uci -q get prism.config.cn_dns)" ]; then
+		uci add_list prism.config.cn_dns='223.5.5.5'
+		uci add_list prism.config.cn_dns='223.6.6.6'
+		uci commit prism
+	fi
+fi
+
+# 8. uhttpd: enable HTTPS (443) alongside HTTP when SSL support is installed
+if [ -f /etc/config/uhttpd ] && uci -q get uhttpd.main >/dev/null 2>&1; then
+	if [ -e /usr/lib/libustream-ssl.so ] || [ -x /usr/sbin/px5g ] ||
+	   [ -x /usr/bin/px5g-openssl ] || [ -x /usr/sbin/px5g-openssl ]; then
+		uci_add_list_once uhttpd.main.listen_https '0.0.0.0:443'
+		uci_add_list_once uhttpd.main.listen_https '[::]:443'
+		uci commit uhttpd
+	fi
+fi
+
+# 9. Wi-Fi RF defaults on fresh install ONLY (never clobber existing SSID/key)
+if [ "$ai_defaults_applied" != "1" ] && [ -f /etc/config/wireless ]; then
+	wifi_changed=0
+	for r in radio0 radio1; do
+		uci -q get "wireless.$r" >/dev/null 2>&1 || continue
+		band="$(uci -q get "wireless.$r.band")"
+		iface="default_$r"
+
+		# Skip if user already configured a custom iface/key or non-default encryption
+		if ! uci -q get "wireless.$iface" >/dev/null 2>&1; then
+			continue
+		fi
+		if [ -n "$(uci -q get "wireless.$iface.key")" ]; then
+			continue
+		fi
+		cur_enc="$(uci -q get "wireless.$iface.encryption")"
+		if [ -n "$cur_enc" ] && [ "$cur_enc" != "none" ]; then
+			continue
+		fi
+
+		case "$band" in
+			5g)
+				uci set "wireless.$r.country=CN"
+				uci set "wireless.$r.channel=149"
+				uci set "wireless.$r.htmode=EHT80"
+				uci set "wireless.$r.he_bss_color=27"
+				uci set "wireless.$r.cell_density=0"
+				# Never set sae/psk2 without a passphrase (hostapd fails to start AP).
+				# Keep open until user sets a key in LuCI; apply RF & roaming defaults only.
+				uci set "wireless.$iface.disassoc_low_ack=0"
+				uci set "wireless.$iface.bss_transition=1"
+				wifi_changed=1
+				;;
+			2g)
+				uci set "wireless.$r.country=CN"
+				uci set "wireless.$r.channel=6"
+				uci set "wireless.$r.htmode=HT20"
+				uci set "wireless.$iface.disassoc_low_ack=0"
+				uci set "wireless.$iface.skip_inactivity_poll=1"
+				wifi_changed=1
+				;;
+		esac
+	done
+	[ "$wifi_changed" = "1" ] && uci commit wireless
+fi
+
+# Mark one-shot first-boot AI defaults as applied (persisted in /etc/config/system)
+if [ "$ai_defaults_applied" != "1" ] && uci -q get system.@system[0] >/dev/null 2>&1; then
+	uci set system.@system[0].sr7420_ai_defaults='1'
+	uci commit system
+fi
+
+exit 0

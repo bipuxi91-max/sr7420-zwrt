@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Re-apply persisted SR7420 RTL8372N hardware WAN egress shaper on boot.
+# Defaults to 0 (unlimited) until configured via `sr7420-wan-shaper <kbps>`.
+
+START=96
+USE_PROCD=1
+
+start_service() {
+	[ -x /usr/sbin/sr7420-wan-shaper ] || return 0
+	/usr/sbin/sr7420-wan-shaper apply >/dev/null 2>&1 || true
+}
+
+reload_service() {
+	start_service
+}
