@@ -25,7 +25,10 @@ uci_add_list_once() {
 
 ai_defaults_applied="$(uci -q get system.@system[0].sr7420_ai_defaults)"
 
-# 1. Enable clean procd EEE-off and WAN shaper boot services (avoids /etc/rc.local)
+# 1. Enable clean procd THP-off, EEE-off and WAN shaper boot services (avoids /etc/rc.local)
+if [ -x /etc/init.d/sr7420-thp-off ]; then
+	/etc/init.d/sr7420-thp-off enable 2>/dev/null || true
+fi
 if [ -x /etc/init.d/sr7420-eee-off ]; then
 	/etc/init.d/sr7420-eee-off enable 2>/dev/null || true
 fi
@@ -94,7 +97,7 @@ if [ -f /etc/config/dhcp ] && uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
 	uci commit dhcp
 fi
 
-# 6. AdGuard Home: Go runtime GC + 150 MiB memory limit (keeps enabled untouched)
+# 6. AdGuard Home: Go runtime GC + 110 MiB memory limit (keeps enabled untouched)
 if [ -f /etc/config/adguardhome ] && uci -q get adguardhome.config >/dev/null 2>&1; then
 	agh_changed=0
 	if [ -z "$(uci -q get adguardhome.config.gc)" ]; then
@@ -103,19 +106,25 @@ if [ -f /etc/config/adguardhome ] && uci -q get adguardhome.config >/dev/null 2>
 	fi
 	cur_mem="$(uci -q get adguardhome.config.memlimit)"
 	if [ -z "$cur_mem" ] || [ "$cur_mem" = "0" ]; then
-		uci set adguardhome.config.memlimit='157286400'
+		uci set adguardhome.config.memlimit='115343360'
 		agh_changed=1
 	fi
 	[ "$agh_changed" = "1" ] && uci commit adguardhome
 fi
 
-# 7. Prism: low-jitter China DNS defaults (only when cn_dns is unset)
+# 7. Prism: low-jitter China DNS & Go memory limit defaults (only when unset)
 if [ -f /etc/config/prism ] && uci -q get prism.config >/dev/null 2>&1; then
+	prism_changed=0
 	if [ -z "$(uci -q get prism.config.cn_dns)" ]; then
 		uci add_list prism.config.cn_dns='223.5.5.5'
 		uci add_list prism.config.cn_dns='223.6.6.6'
-		uci commit prism
+		prism_changed=1
 	fi
+	if [ -z "$(uci -q get prism.config.mem_limit)" ]; then
+		uci set prism.config.mem_limit='140MiB'
+		prism_changed=1
+	fi
+	[ "$prism_changed" = "1" ] && uci commit prism
 fi
 
 # 8. uhttpd: enable HTTPS (443) alongside HTTP when SSL support is installed

@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Disable Transparent Huge Pages (THP) early at boot to prevent Go daemon
+# (AdGuardHome / mihomo) RSS inflation and khugepaged compaction stalls on 1GB RAM.
+
+START=10
+USE_PROCD=1
+
+disable_thp() {
+	[ -w /sys/kernel/mm/transparent_hugepage/enabled ] && echo never > /sys/kernel/mm/transparent_hugepage/enabled || true
+	[ -w /sys/kernel/mm/transparent_hugepage/defrag ] && echo never > /sys/kernel/mm/transparent_hugepage/defrag || true
+}
+
+start_service() {
+	disable_thp
+}
+
+reload_service() {
+	disable_thp
+}
