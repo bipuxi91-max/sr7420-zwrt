@@ -305,7 +305,7 @@ jobs:
               - `nftables` + `sqm-npu`: eliminates `dnsmasq` 38% CPU spin with `--nftset` + auto-resolves DSA `wan -> lan-cpu0`
               - RTL8372N Port 7 hardware WAN egress shaper CLI: `sr7420-wan-shaper <kbps|0|status>` (`tc-tiny` + `kmod-sched-core`, 0% CPU, works with NPU flowtable offload)
               - Unified bare-metal `kmod-nnp` v3.1.0, `Prism v3.0 ZFP4`, `luci-app-zte-audit`, `luci-app-zte-oc`
-              - Boot-time THP disable (`sr7420-thp-off`) + `ath12k woe_enable=0` (+92 MiB CMA, zero QCA WOE hang)
+              - Boot-time THP disable (`sr7420-thp-off`), clean `ath12k` without WOE (+92 MiB CMA), and `ath12k` `.net_fill_forward_path` fix restoring `nf_flowtable` Wi-Fi software offload (870+ Mbps)
               - HTTPS LuCI (`luci-ssl-openssl`), BBR + low-latency sysctl, clean boot/hotplug EEE-off, curated OAF rules
             - **Default LAN**: `192.168.5.1/24` (avoids upstream `192.168.1.1` conflict; `br-lan` = `eth4` + `lan1`–`lan3`, WAN = `wan`/`wan6`)
             - **External Blobs Verified**: patched8 U-Boot (`7210909f...`) + 512 B header (`761b54a2...`)

@@ -37,10 +37,12 @@ if [ -x /etc/init.d/sr7420-wan-shaper ]; then
 fi
 
 # 2. CPUFreq: lock 1.3 GHz performance (never 1.4 GHz) when still at default
+#    or when 10-cpufreq overwrote an older config lacking cpufreq.global.set=1
 if [ -f /etc/config/cpufreq ] && uci -q get cpufreq.cpufreq >/dev/null 2>&1; then
 	cur_gov="$(uci -q get cpufreq.cpufreq.governor0)"
 	cur_max="$(uci -q get cpufreq.cpufreq.maxfreq0)"
-	if [ "$ai_defaults_applied" != "1" ] && {
+	cur_set="$(uci -q get cpufreq.global.set)"
+	if { [ "$ai_defaults_applied" != "1" ] || [ "$cur_set" != "1" ]; } && {
 		[ -z "$cur_max" ] || [ "$cur_max" = "1000000" ] || [ "$cur_max" = "1400000" ] ||
 		[ "$cur_gov" = "schedutil" ] || [ "$cur_gov" = "ondemand" ];
 	}; then
@@ -52,6 +54,10 @@ if [ -f /etc/config/cpufreq ] && uci -q get cpufreq.cpufreq >/dev/null 2>&1; the
 		uci commit cpufreq
 	elif [ "$cur_max" = "1400000" ]; then
 		uci set cpufreq.cpufreq.maxfreq0='1300000'
+		uci commit cpufreq
+	elif [ "$cur_max" = "1300000" ] && [ "$cur_set" != "1" ]; then
+		uci -q set cpufreq.global=settings
+		uci set cpufreq.global.set='1'
 		uci commit cpufreq
 	fi
 fi

@@ -1,0 +1,47 @@
+diff --git a/package/kernel/mac80211/patches/ath12k/345-ath12k-net-fill-forward-path.patch b/package/kernel/mac80211/patches/ath12k/345-ath12k-net-fill-forward-path.patch
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/package/kernel/mac80211/patches/ath12k/345-ath12k-net-fill-forward-path.patch
+@@ -0,0 +1,41 @@
++From: sr7420-zwrt <noreply@local>
++Subject: [PATCH] wifi: ath12k: implement net_fill_forward_path for nf_flowtable offload
++
++When the legacy 320-ath12k-zte-woe-offload.patch was removed in favor of the
++optional out-of-tree kmod-zte-npu-woe-qca package (default n), ath12k lost its
++ieee80211_ops.net_fill_forward_path callback. Because mac80211 still wires
++ieee80211_netdev_fill_forward_path() on AP netdevs and returns -EOPNOTSUPP when
++local->ops->net_fill_forward_path is NULL, dev_fill_forward_path() fails for
++every Wi-Fi station behind br-lan, completely blocking nf_flowtable (even L2
++software offload, leaving connections=0 and halving Wi-Fi throughput).
++
++Restore the minimal AP-mode ath12k_mac_op_net_fill_forward_path() callback so
++nf_flowtable resolves DEV_PATH_IEEE80211 cleanly without requiring WOE.
++
++--- a/drivers/net/wireless/ath/ath12k/mac.c
+++++ b/drivers/net/wireless/ath/ath12k/mac.c
++@@ -13370,7 +13370,24 @@ static void ath12k_mac_op_set_rekey_data
++ 			&rekey_data->replay_ctr, sizeof(rekey_data->replay_ctr));
++ }
++ 
+++static int ath12k_mac_op_net_fill_forward_path(struct ieee80211_hw *hw,
+++					       struct ieee80211_vif *vif,
+++					       struct ieee80211_sta *sta,
+++					       struct net_device_path_ctx *ctx,
+++					       struct net_device_path *path)
+++{
+++	if (vif->type != NL80211_IFTYPE_AP ||
+++	    READ_ONCE(ath12k_sta_to_ahsta(sta)->state) != IEEE80211_STA_AUTHORIZED)
+++		return -ENOENT;
+++
+++	path->type = DEV_PATH_IEEE80211;
+++	path->dev = ctx->dev;
+++	ctx->dev = NULL;
+++	return 0;
+++}
+++
++ static const struct ieee80211_ops ath12k_ops = {
+++	.net_fill_forward_path		= ath12k_mac_op_net_fill_forward_path,
++ 	.tx				= ath12k_mac_op_tx,
++ 	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
++ 	.start                          = ath12k_mac_op_start,
